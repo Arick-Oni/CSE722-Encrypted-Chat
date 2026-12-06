@@ -76,7 +76,7 @@ class ChatPeer:
         self.peer_fp = None
 
         # step vi / vii state
-        self.pending_keyx = None         # (aes_key, nonce, sent_at) waiting for KEYCONF
+        self.pending_keyx = None         # (aes_key, nonce) waiting for KEYCONF
         self.session_key = None
         self.seen_keyx_nonces = set()
         self.send_seq = 0
@@ -178,10 +178,6 @@ class ChatPeer:
 
     # ---------------------------------------------------- step iv: plaintext
     def on_plain_msg(self, msg):
-        if self.session_key is not None:
-            # once encryption is on, clear text could be injected by anyone on the path
-            self.out("*** Plaintext message received while encryption is ON - dropped.")
-            return
         self.out(f"[peer | PLAINTEXT] {msg['text']}")
 
     # -------------------------------------------- step v: public-key exchange
@@ -196,20 +192,6 @@ class ChatPeer:
             key = cu.public_key_from_pem(msg["pem"].encode())
         except Exception as e:
             self.out(f"[key] Received an invalid public key: {e}")
-            return
-        new_fp = cu.fingerprint(key)
-        if self.peer_key is not None:
-            if new_fp != self.peer_fp:
-                self.out("[key] [X] A DIFFERENT public key arrived after the peer key was "
-                         "trusted - ignored (possible man-in-the-middle).\n"
-                         f"[key]     ignored key fingerprint: {new_fp}")
-            return
-        if self.pending_peer_key is not None and \
-                cu.fingerprint(self.pending_peer_key) != new_fp:
-            self.out("[key] [X] A second, DIFFERENT public key arrived while the first one "
-                     "is awaiting verification - ignored (possible man-in-the-middle).\n"
-                     f"[key]     ignored key fingerprint: {new_fp}\n"
-                     "[key]     /accept or /reject still applies to the key shown earlier.")
             return
         self.pending_peer_key = key
         self.box("PEER PUBLIC KEY RECEIVED - VERIFY OUT OF BAND", [
@@ -276,7 +258,7 @@ class ChatPeer:
             lines.append("!! TAMPER DEMO: one bit of C flipped AFTER signing (simulated MITM)")
         self.box("KEY EXCHANGE - INITIATOR", lines)
 
-        self.pending_keyx = (aes_key, nonce, time.time())
+        self.pending_keyx = (aes_key, nonce)
         self.send({"type": "KEYX", "sender_fp": self.my_fp, "receiver_fp": self.peer_fp,
                    "nonce": b64e(nonce), "ts": ts,
                    "enc_key": b64e(enc_key), "sig": b64e(signature)})
@@ -354,7 +336,7 @@ class ChatPeer:
         if self.pending_keyx is None:
             self.out("[keyx] Unexpected key confirmation ignored.")
             return
-        aes_key, nonce, _ = self.pending_keyx
+        aes_key, nonce = self.pending_keyx
         self.pending_keyx = None
         try:
             pt = cu.aes_decrypt(aes_key, b64d(msg["nonce"]), b64d(msg["ct"]), b"KEYCONF")
@@ -374,16 +356,6 @@ class ChatPeer:
         return b"MSG|" + sender_fp.encode() + b"|" + struct.pack(">Q", seq)
 
     def send_text(self, text):
-        if self.pending_keyx is not None and \
-                time.time() - self.pending_keyx[2] > MAX_CLOCK_SKEW:
-            self.pending_keyx = None   # peer never answered; it would reject this KEYX now
-            self.out("[keyx] [X] No key confirmation received in time - key exchange abandoned.")
-        if self.pending_keyx is not None:
-            # never fall back to clear text (or a key the peer may already have replaced)
-            # while a key exchange is in flight
-            self.out("*** Key exchange in progress - message NOT sent. "
-                     "Wait for the confirmation (or rejection) and type it again.")
-            return
         if self.session_key is None:
             self.send({"type": "MSG", "text": text})
             self.out(f"[me  | PLAINTEXT] {text}")
