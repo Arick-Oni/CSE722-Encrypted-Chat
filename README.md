@@ -70,13 +70,33 @@ In the second terminal, connect to `127.0.0.1:5000`.
 | iii  | type B's IP | press Enter |
 | iv   | `hello` (sent in **plaintext**) | `hi` (reply in plaintext) |
 | v    | `/sendkey` | B receives A's key and **automatically sends its own back** |
-| v    | compare B's fingerprint aloud → `/accept` | compare A's fingerprint aloud → `/accept` |
+| v    | compare B's fingerprint aloud → `/accept <B's full fingerprint>` | compare A's fingerprint aloud → `/accept <A's full fingerprint>` |
 | vi   | `/keyx` creates and sends the AES-256 key | B prints the **7 verification checks** and sends a confirmation |
 | vii  | `secret message` (**encrypted**) | `secret reply` (**encrypted**) |
 
 Extra demo: `/keyx tamper` flips one bit of the encrypted key after signing it. B must report **"RSA-PSS signature INVALID"**, which shows that the authenticity and integrity checks work.
 
-All commands: `/help /fp /peerfp /sendkey /accept /reject /keyx /keyx tamper /status /quit`
+All commands: `/help /fp /peerfp /sendkey /accept <fingerprint> /reject /keyx /keyx tamper /status /quit`
+
+### Fingerprint acceptance (step v)
+
+After comparing the peer's fingerprint with their `/fp` output out of band, type
+`/accept` followed by all 64 hexadecimal digits of that fingerprint. Spaces between
+groups and uppercase/lowercase letters are accepted. A bare `/accept`, incomplete
+fingerprint, or mismatch leaves the key untrusted. If another key arrives before
+acceptance, compare its fingerprint out of band before approving it. Once trusted,
+the peer identity is fixed for that connection. Start a fresh connection to verify
+a different identity.
+
+### Encryption transition (steps vi-vii)
+
+While `/keyx` awaits confirmation, outgoing chat and additional `/keyx` commands
+are blocked. Chat text entered during this period must be resent after the exchange
+completes. `/status` shows the pending exchange and whether an existing encryption
+key is active. A successful exchange enables AES-256-GCM and rejects incoming
+plaintext chat. A failed exchange reports the resulting encryption state. Failure
+of the initial exchange leaves plaintext mode active; failure to replace an existing
+session key keeps that key active.
 
 ## 5. Capturing packets with Wireshark
 
@@ -108,6 +128,15 @@ Messages:     ENC {seq, nonce(12 B random), AES-256-GCM(K, text, AAD = "MSG"|FP_
 ```
 
 Wire format: every frame is a 4-byte big-endian length followed by a UTF-8 JSON object.
+
+### Regression checks
+
+Run `python -m unittest discover -s tests -v` from the repository directory after
+installing the requirements. These checks cover chat-state enforcement, key
+confirmation, fingerprint validation, and concurrent public-key acceptance. The
+console walkthrough also launches two clients on local TCP ports, exercises the
+tamper demo and encrypted chat in both directions, and checks clean exit and
+identity-key persistence after restart.
 
 ## 7. Files
 
