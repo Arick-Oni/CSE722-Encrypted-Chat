@@ -30,14 +30,15 @@ Commands
   /fp              show MY identity-key fingerprint (read it aloud to your peer)
   /peerfp          show the peer's verified fingerprint
   /sendkey         step v  : send my public key (peer replies with theirs)
-  /accept          step v  : fingerprint matched out of band -> trust peer key
+  /accept <fingerprint>  step v : trust the full SHA-256 fingerprint compared out of band
   /reject          step v  : fingerprint did NOT match -> discard peer key
   /keyx            step vi : generate an AES-256 key and send it securely
   /keyx tamper     demo    : same, but corrupt the message in transit (must FAIL)
   /status          show connection / trust / encryption state
   /quit            leave the chat
 Anything else you type is sent as a chat message
-(plaintext before /keyx, AES-256-GCM encrypted after it).
+(plaintext before /keyx, AES-256-GCM encrypted after confirmation).
+While key confirmation is pending, chat sends are blocked; resend after completion.
 """
 
 
@@ -67,6 +68,9 @@ class ChatPeer:
         self.connected = threading.Event()
         self.send_lock = threading.Lock()
         self.print_lock = threading.Lock()
+        # Console commands and received frames share this lock. Each handler
+        # checks and updates trust/session state atomically with its wire sends.
+        self.state_lock = threading.Lock()
         self.running = True
 
         # step v state
@@ -174,13 +178,27 @@ class ChatPeer:
         if handler is None:
             self.out(f"*** Unknown message type: {msg.get('type')!r}")
         else:
-            handler(msg)
+            with self.state_lock:
+                handler(msg)
 
     # ---------------------------------------------------- step iv: plaintext
+    # Change 1 - Enforce encrypted-chat state
+    # Step iv permits plaintext before key exchange. Step vii uses encrypted
+    # chat after confirmation. Previously MSG frames were always displayed and
+    # typing during the exchange could send plaintext. Reject plaintext after
+    # establishment and block outgoing chat until pending confirmation finishes.
     def on_plain_msg(self, msg):
+        if self.session_key is not None:
+            self.out("*** Plaintext message rejected: AES-256-GCM is ON.")
+            return
         self.out(f"[peer | PLAINTEXT] {msg['text']}")
 
     # -------------------------------------------- step v: public-key exchange
+    # Change 2 - Bind acceptance to the verified fingerprint
+    # Step v requires comparing each identity fingerprint out of band. A bare
+    # /accept previously trusted whichever key was pending at execution time.
+    # Require the compared fingerprint and check/install that key under the
+    # shared state lock. A trusted identity is fixed for this connection.
     def cmd_sendkey(self, is_reply=False):
         self.send({"type": "PUBKEY", "reply": is_reply,
                    "pem": cu.public_key_to_pem(self.public_key).decode()})
@@ -193,24 +211,44 @@ class ChatPeer:
         except Exception as e:
             self.out(f"[key] Received an invalid public key: {e}")
             return
+        fingerprint = cu.fingerprint(key)
+        if self.peer_key is not None:
+            if fingerprint == self.peer_fp:
+                self.out("[key] Received public key is already trusted.")
+            else:
+                self.out("[key] Different peer identity rejected. Start a fresh connection "
+                         "to verify a different identity.")
+            return
         self.pending_peer_key = key
         self.box("PEER PUBLIC KEY RECEIVED - VERIFY OUT OF BAND", [
             "Fingerprint (SHA-256) of the key just received:",
-            "  " + cu.fingerprint(key),
+            "  " + fingerprint,
             "",
             "Ask your peer to type /fp and read THEIR fingerprint aloud",
-            "(or compare screens). If every group matches type /accept,",
-            "otherwise type /reject (possible man-in-the-middle!).",
+            "(or compare screens). If every group matches, type",
+            "/accept followed by the full fingerprint you compared.",
+            "Use uppercase or lowercase, with optional spaces.",
+            "If fingerprints differ, type /reject (possible man-in-the-middle!).",
         ])
         if not msg.get("reply") and not self.sent_my_key:
             self.cmd_sendkey(is_reply=True)
 
-    def cmd_accept(self):
+    def cmd_accept(self, fingerprint=""):
+        expected = "".join(fingerprint.split()).upper()
+        if len(expected) != 64 or any(c not in "0123456789ABCDEF" for c in expected):
+            self.out("[key] Usage: /accept <full SHA-256 fingerprint compared out of band>. "
+                     "Enter all 64 hex digits; use either case and optional spaces.")
+            return
         if self.pending_peer_key is None:
             self.out("[key] No peer key is waiting for verification.")
             return
+        pending_fp = cu.fingerprint(self.pending_peer_key)
+        if expected != pending_fp.replace(" ", ""):
+            self.out("[key] Fingerprint mismatch. Pending key remains untrusted. "
+                     "Compare the current fingerprint out of band or use /reject.")
+            return
         self.peer_key = self.pending_peer_key
-        self.peer_fp = cu.fingerprint(self.peer_key)
+        self.peer_fp = pending_fp
         self.pending_peer_key = None
         self.send({"type": "KEY_VERIFIED"})
         self.out(f"[key] [OK] Peer key TRUSTED. Fingerprint: {self.peer_fp}")
@@ -231,8 +269,12 @@ class ChatPeer:
 
     # ------------------------------------------- step vi: AES key agreement
     def cmd_keyx(self, tamper=False):
+        if self.pending_keyx is not None:
+            self.out("[keyx] Key confirmation is pending. Wait before starting another exchange.")
+            return
         if self.peer_key is None:
-            self.out("[keyx] Exchange and verify public keys first (/sendkey, /accept).")
+            self.out("[keyx] Exchange and verify public keys first "
+                     "(/sendkey, /accept <fingerprint>).")
             return
         aes_key = cu.new_aes_key()
         nonce = os.urandom(KEYX_NONCE_BYTES)
@@ -268,7 +310,8 @@ class ChatPeer:
 
         def fail(reason):
             steps.append(f"[X] FAILED: {reason}")
-            steps.append("Key REJECTED. No session key installed.")
+            steps.append("Key REJECTED. No new session key installed.")
+            steps.append("Encryption: " + self.encryption_status())
             self.box("KEY EXCHANGE - VERIFICATION (RESPONDER)", steps)
             self.send({"type": "KEYX_FAIL", "reason": reason})
 
@@ -329,25 +372,36 @@ class ChatPeer:
         self.box("KEY EXCHANGE - VERIFICATION (RESPONDER)", steps)
 
     def on_keyx_fail(self, msg):
+        if self.pending_keyx is None:
+            self.out("[keyx] Unexpected key-exchange failure ignored.")
+            return
         self.pending_keyx = None
-        self.out(f"[keyx] [X] Peer rejected the key exchange: {msg.get('reason')}")
+        self.out(f"[keyx] [X] Peer rejected the key exchange: {msg.get('reason')}\n"
+                 f"[keyx] Encryption: {self.encryption_status()}")
 
     def on_keyconf(self, msg):
         if self.pending_keyx is None:
             self.out("[keyx] Unexpected key confirmation ignored.")
             return
         aes_key, nonce = self.pending_keyx
-        self.pending_keyx = None
+        # Keep the pending marker until validation completes. The state lock
+        # prevents the console from sending during validation/key installation.
         try:
             pt = cu.aes_decrypt(aes_key, b64d(msg["nonce"]), b64d(msg["ct"]), b"KEYCONF")
-        except cu.InvalidTag:
-            self.out("[keyx] [X] Key confirmation failed (bad tag). Key NOT installed.")
+        except (cu.InvalidTag, ValueError, TypeError, KeyError):
+            self.pending_keyx = None
+            self.out("[keyx] [X] Key confirmation failed (bad tag or malformed message). "
+                     "New key NOT installed.\n"
+                     f"[keyx] Encryption: {self.encryption_status()}")
             return
         if pt != b"KEYCONF|" + nonce:
-            self.out("[keyx] [X] Key confirmation has the wrong nonce. Key NOT installed.")
+            self.pending_keyx = None
+            self.out("[keyx] [X] Key confirmation has the wrong nonce. New key NOT installed.\n"
+                     f"[keyx] Encryption: {self.encryption_status()}")
             return
         self.session_key = aes_key
         self.send_seq = self.recv_seq = 0
+        self.pending_keyx = None
         self.out("[keyx] [OK] Peer proved it holds K (AES-GCM confirmation of nonce N).\n"
                  "[keyx] [OK] AES-256 session established - chat is now ENCRYPTED.")
 
@@ -356,6 +410,10 @@ class ChatPeer:
         return b"MSG|" + sender_fp.encode() + b"|" + struct.pack(">Q", seq)
 
     def send_text(self, text):
+        if self.pending_keyx is not None:
+            self.out("[chat] Message not sent: key confirmation is pending. "
+                     "Resend your message after the exchange completes.")
+            return
         if self.session_key is None:
             self.send({"type": "MSG", "text": text})
             self.out(f"[me  | PLAINTEXT] {text}")
@@ -390,16 +448,26 @@ class ChatPeer:
         self.out("*** Peer left the chat. Press Enter to exit.")
 
     # ---------------------------------------------------------------- status
+    def encryption_status(self):
+        status = "AES-256-GCM ON" if self.session_key else "OFF (plaintext)"
+        if self.pending_keyx is not None:
+            status += "; key confirmation pending, chat sends blocked"
+        return status
+
     def cmd_status(self):
         self.box("STATUS", [
             f"Connected to   : {self.peer_addr[0]}:{self.peer_addr[1]}",
             f"My fingerprint : {self.my_fp}",
             f"Peer key       : {'TRUSTED ' + self.peer_fp if self.peer_key else 'not verified'}",
-            f"Encryption     : {'AES-256-GCM ON' if self.session_key else 'OFF (plaintext)'}",
+            f"Encryption     : {self.encryption_status()}",
         ])
 
     # ------------------------------------------------------------ main loop
     def handle_line(self, line):
+        with self.state_lock:
+            self._handle_line(line)
+
+    def _handle_line(self, line):
         cmd = line.strip()
         if not cmd:
             return
@@ -411,8 +479,8 @@ class ChatPeer:
             self.out(f"[key] Peer fingerprint: {self.peer_fp or 'not verified yet'}")
         elif cmd == "/sendkey":
             self.cmd_sendkey()
-        elif cmd == "/accept":
-            self.cmd_accept()
+        elif cmd.split(maxsplit=1)[0] == "/accept":
+            self.cmd_accept(cmd[len("/accept"):].strip())
         elif cmd == "/reject":
             self.cmd_reject()
         elif cmd == "/keyx":
@@ -488,7 +556,8 @@ def main():
         pass
 
     print(f"Connected to {peer.peer_addr[0]}:{peer.peer_addr[1]}. Type /help for commands.")
-    threading.Thread(target=peer.receive_loop, daemon=True).start()
+    receiver = threading.Thread(target=peer.receive_loop, daemon=True)
+    receiver.start()
 
     sys.stdout.write("> ")
     sys.stdout.flush()
@@ -504,6 +573,14 @@ def main():
         except OSError as e:
             print(f"*** Send failed: {e}")
             break
+    # Finish the socket before closing it so Windows delivers the queued BYE
+    # and the receiving thread exits before the process tears down its output.
+    peer.running = False
+    try:
+        peer.sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    receiver.join(timeout=2)
     try:
         peer.sock.close()
     except OSError:
